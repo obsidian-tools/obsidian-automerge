@@ -57,6 +57,49 @@ export function listChanges(doc: A.Doc<unknown>): ChangeInfo[] {
 	}));
 }
 
+/** A run of consecutive changes shown as one timeline entry. */
+export interface ChangeGroup {
+	/** The first change's hash; stays the same as the group grows. */
+	id: string;
+	author: string | null;
+	changes: ChangeInfo[];
+	start: number;
+	end: number;
+	/** Heads before the group / after it, for diffing the whole group. */
+	from: string[];
+	to: string[];
+}
+
+/** Changes that may be merged with their neighbours share a key; others are always their own entry. */
+function groupKey(c: ChangeInfo): string | null {
+	if (!c.meta || c.meta.kind === "edit") return "edit";
+	if (c.meta.kind === "agent") return `agent\0${c.meta.context ?? ""}`;
+	return null;
+}
+
+/**
+ * Group consecutive changes by the same author into sessions: your saves until
+ * you pause for `gapMs`, or all of an agent's edits for one prompt.
+ * `changes` are oldest first; so are the groups.
+ */
+export function groupChanges(changes: ChangeInfo[], gapMs: number): ChangeGroup[] {
+	const groups: ChangeGroup[] = [];
+	let lastKey: string | null = null;
+	for (const c of changes) {
+		const key = groupKey(c);
+		const g = groups.at(-1);
+		if (g && key !== null && key === lastKey && c.author === g.author && c.time - g.end <= gapMs) {
+			g.changes.push(c);
+			g.end = c.time;
+			g.to = [c.hash];
+		} else {
+			groups.push({ id: c.hash, author: c.author, changes: [c], start: c.time, end: c.time, from: c.deps, to: [c.hash] });
+		}
+		lastKey = key;
+	}
+	return groups;
+}
+
 export function textAt(doc: A.Doc<NoteDoc>, heads: A.Heads): string {
 	if (heads.length === 0) return "";
 	const v = A.view(doc, heads).content;

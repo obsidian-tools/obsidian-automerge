@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { before, describe, test } from "node:test";
 import { A, initAutomerge } from "../src/core/automerge.ts";
 import { DocStore } from "../src/core/docstore.ts";
-import { applyPatches, diffChange, diffLines, diffText, listChanges, type NoteDoc } from "../src/core/history.ts";
+import { applyPatches, type ChangeInfo, diffChange, diffLines, diffText, groupChanges, listChanges, type NoteDoc } from "../src/core/history.ts";
 import { newAuthorId, newDocumentId } from "../src/core/ids.ts";
 import { FileSystemStorageAdapter } from "../src/core/storage.ts";
 import { MemFs } from "./memfs.ts";
@@ -155,5 +155,40 @@ describe("diffs", () => {
 			out.map((l) => (l.kind === "gap" ? `…${l.lines}` : l.segments.map((s) => s.text).join(""))),
 			["…9", "line 9", "new line", "line 10", "…9"],
 		);
+	});
+});
+
+describe("grouping", () => {
+	const change = (hash: string, author: string, time: number, meta: ChangeInfo["meta"], deps: string[] = []): ChangeInfo => ({
+		hash,
+		actor: "a",
+		author,
+		seq: 1,
+		time,
+		deps,
+		meta,
+	});
+
+	test("groups saves by the same author until a pause, and agent edits by prompt", () => {
+		const min = 60_000;
+		const groups = groupChanges(
+			[
+				change("c", USER, 0, { kind: "create" }),
+				change("e1", USER, 1 * min, { kind: "edit" }, ["c"]),
+				change("e2", USER, 2 * min, { kind: "edit" }, ["e1"]),
+				change("p1", PI, 3 * min, { kind: "agent", label: "edit", context: "fix typos" }, ["e2"]),
+				change("p2", PI, 3 * min, { kind: "agent", label: "write", context: "fix typos" }, ["p1"]),
+				change("p3", PI, 4 * min, { kind: "agent", label: "edit", context: "add summary" }, ["p2"]),
+				change("e3", USER, 5 * min, { kind: "edit" }, ["p3"]),
+				change("e4", USER, 30 * min, { kind: "edit" }, ["e3"]),
+			],
+			10 * min,
+		);
+		assert.deepEqual(
+			groups.map((g) => g.changes.map((c) => c.hash).join("+")),
+			["c", "e1+e2", "p1+p2", "p3", "e3", "e4"],
+		);
+		assert.deepEqual(groups[1].from, ["c"]);
+		assert.deepEqual(groups[1].to, ["e2"]);
 	});
 });
