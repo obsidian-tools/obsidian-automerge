@@ -20,7 +20,17 @@ export interface ChangeOptions {
 	message?: string;
 	/** Unix time in seconds. */
 	time?: number;
+	/**
+	 * Make the change as if the doc were at these heads, i.e. concurrent with
+	 * anything that happened since. Automerge merges the two.
+	 */
+	at?: string[];
+	/** Batch the write to storage, for rapid-fire changes like keystrokes. */
+	deferPersist?: boolean;
 }
+
+/** How long deferred changes wait before being written to storage. */
+const PERSIST_DELAY_MS = 1000;
 
 export interface CreateWithActor {
 	/** Fixed actor id (hex); the doc gets no author. */
@@ -44,6 +54,7 @@ export class DocStore {
 	private entries = new Map<string, Entry>();
 	private queues = new Map<string, Promise<unknown>>();
 	private pinned = new Set<string>();
+	private persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	private storage: StorageAdapterInterface;
 	private opts: { author: string; maxCached?: number };
 
@@ -112,7 +123,7 @@ export class DocStore {
 		if (this.entries.size <= max) return;
 		for (const [id, entry] of this.entries) {
 			if (this.entries.size <= max) break;
-			if (this.pinned.has(id) || this.queues.has(id)) continue;
+			if (this.pinned.has(id) || this.queues.has(id) || this.persistTimers.has(id)) continue;
 			this.entries.delete(id);
 			A.free(entry.doc);
 		}
@@ -138,7 +149,13 @@ export class DocStore {
 		return this.enqueue(id, async () => {
 			if (await this.entry(id)) throw new Error(`Document ${id} already exists`);
 			const initOpts = "actor" in opts ? { actor: opts.actor } : { author: opts.author };
-			const doc = A.change(A.init<T>(initOpts), { message: opts.message, time: opts.time }, init);
+			let doc = A.change(A.init<T>(initOpts), { message: opts.message, time: opts.time }, init);
+			// Hold every cached doc as the default author, so the common case (the user's edits) needs no fork.
+			if (A.getAuthor(doc) !== this.opts.author) {
+				const mine = A.clone(doc, { author: this.opts.author });
+				A.free(doc);
+				doc = mine;
+			}
 			const entry: Entry = { doc, savedHeads: [], chunks: [] };
 			this.entries.set(id, entry);
 			await this.persist(id, entry);
@@ -147,7 +164,8 @@ export class DocStore {
 
 	/**
 	 * Change a doc as `opts.author`. Resolves false if nothing changed (e.g.
-	 * the text was already up to date) or the doc doesn't exist.
+	 * the text was already up to date, or `fn` decided not to touch it) or the
+	 * doc doesn't exist.
 	 */
 	change<T>(id: string, opts: ChangeOptions, fn: (doc: T) => void): Promise<boolean> {
 		return this.enqueue(id, async () => {
@@ -155,13 +173,14 @@ export class DocStore {
 			if (!e) return false;
 			const before = A.getHeads(e.doc);
 			const changeOpts = { message: opts.message, time: opts.time };
+			const apply = (doc: A.Doc<any>) => (opts.at ? A.changeAt(doc, opts.at, changeOpts, fn).newDoc : A.change(doc, changeOpts, fn));
 			let next: A.Doc<any>;
 			if (opts.author === A.getAuthor(e.doc)) {
-				next = A.change(e.doc, changeOpts, fn);
+				next = apply(e.doc);
 			} else {
 				// Each author writes through its own fork (and so its own actor id), then we merge it in.
 				let fork = A.clone(e.doc, { author: opts.author });
-				fork = A.change(fork, changeOpts, fn);
+				fork = apply(fork);
 				if (sameHeads(A.getHeads(fork), before)) {
 					A.free(fork);
 					return false;
@@ -171,8 +190,41 @@ export class DocStore {
 			}
 			if (sameHeads(A.getHeads(next), before)) return false;
 			e.doc = next;
-			await this.persist(id, e);
+			if (opts.deferPersist) this.schedulePersist(id);
+			else {
+				this.cancelPersist(id);
+				await this.persist(id, e);
+			}
 			return true;
+		});
+	}
+
+	/** Current heads, or undefined if the doc doesn't exist. */
+	heads(id: string): Promise<string[] | undefined> {
+		return this.read(id, (d) => A.getHeads(d));
+	}
+
+	private schedulePersist(id: string) {
+		this.cancelPersist(id);
+		this.persistTimers.set(
+			id,
+			setTimeout(() => {
+				this.persistTimers.delete(id);
+				void this.persistQueued(id);
+			}, PERSIST_DELAY_MS),
+		);
+	}
+
+	private cancelPersist(id: string) {
+		const t = this.persistTimers.get(id);
+		if (t !== undefined) clearTimeout(t);
+		this.persistTimers.delete(id);
+	}
+
+	private persistQueued(id: string): Promise<void> {
+		return this.enqueue(id, async () => {
+			const e = this.entries.get(id);
+			if (e) await this.persist(id, e);
 		});
 	}
 
@@ -195,12 +247,18 @@ export class DocStore {
 		});
 	}
 
-	/** Wait for all queued work to finish. */
+	/** Write any batched changes now and wait for all queued work to finish. */
 	async flush(): Promise<void> {
+		for (const id of [...this.persistTimers.keys()]) {
+			this.cancelPersist(id);
+			void this.persistQueued(id);
+		}
 		while (this.queues.size > 0) await Promise.all(this.queues.values());
 	}
 
 	close() {
+		for (const t of this.persistTimers.values()) clearTimeout(t);
+		this.persistTimers.clear();
 		for (const e of this.entries.values()) A.free(e.doc);
 		this.entries.clear();
 	}

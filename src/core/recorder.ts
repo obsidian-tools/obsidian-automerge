@@ -26,6 +26,23 @@ const INDEX_GENESIS_ACTOR = "00".repeat(16);
 const EDITOR_SAVE_DELAY_MS = 2500;
 /** Agent edits that never end stop claiming files after this long. */
 const MAX_EDIT_MS = 15 * 60_000;
+/** While a note is being typed in, its (lagging) disk saves are redundant for this long. */
+const LIVE_WINDOW_MS = 10_000;
+/** Tell listeners about keystroke changes once typing pauses for this long. */
+const LIVE_EMIT_MS = 1000;
+
+/** An editor's text. Compared by identity first (CodeMirror docs are immutable), then by value. */
+export interface TextSnapshot {
+	readonly length: number;
+	toString(): string;
+}
+
+/** One text replacement, positioned in the text as it is when the splice is applied. */
+export interface Splice {
+	from: number;
+	deleteCount: number;
+	insert: string;
+}
 
 export interface RecorderHost {
 	/** Read a note straight from disk; null if it doesn't exist. */
@@ -81,6 +98,8 @@ interface ActiveEdit {
 	start: number;
 	end?: number;
 	touched: Set<string>;
+	/** For known paths: each doc's heads when the edit began, so the agent's change merges with typing done meanwhile. */
+	startHeads: Map<string, Promise<string[] | undefined>>;
 }
 
 export interface NoteHistory {
@@ -108,6 +127,11 @@ export class Recorder {
 	private pending = new Map<string, Pending>();
 	private edits = new Set<ActiveEdit>();
 	private userTypedAt = new Map<string, number>();
+	/** docId → the editor text the doc is known to match (live keystroke recording). */
+	private liveShadow = new Map<string, TextSnapshot>();
+	/** docId → when the last keystroke was recorded. */
+	private lastLive = new Map<string, number>();
+	private liveEmitTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	private lastSeen: Record<string, number>;
 	private dirty: Record<string, number>;
 	private saveLocalTimer: ReturnType<typeof setTimeout> | null = null;
@@ -222,30 +246,42 @@ export class Recorder {
 		await this.store.change<VaultIndex>(INDEX_ID, { author: this.userAuthor }, fn);
 	}
 
-	/** Write `text` into the note's history as `author`. Creates the doc on first sight. */
-	private commit(path: string, text: string, author: string, meta: ChangeMeta): Promise<void> {
+	/**
+	 * Write `text` into the note's history as `author`. Creates the doc on first sight.
+	 *
+	 * For an existing doc the change is queued on that doc right away, so it is
+	 * ordered correctly against keystrokes recorded before and after this call.
+	 */
+	private commit(path: string, text: string, author: string, meta: ChangeMeta, at?: string[]): Promise<void> {
+		const existing = this.index.files[path];
+		if (existing) return this.changeText(path, existing, text, author, meta, at);
 		return this.enqueue(async () => {
+			// Someone may have created it while we waited.
+			const docId = this.index.files[path];
+			if (docId) return this.changeText(path, docId, text, author, meta, at);
+			const id = newDocumentId();
 			const time = Math.floor(Date.now() / 1000);
-			let docId = this.index.files[path];
-			if (!docId) {
-				docId = newDocumentId();
-				await this.store.create<NoteDoc>(docId, { author, time, message: encodeMeta({ ...meta, kind: meta.kind === "agent" ? "agent" : "create", path }) }, (d) => {
-					d.content = text;
-				});
-				const id = docId;
-				await this.updateIndex((d) => {
-					d.files[path] = id;
-				});
-				this.emit(path);
-			} else {
-				const changed = await this.store.change<NoteDoc>(docId, { author, time, message: encodeMeta({ ...meta, path }) }, (d) => {
-					if (typeof d.content !== "string") d.content = "";
-					A.updateText(d, ["content"], text);
-				});
-				if (changed) this.emit(path);
-			}
+			await this.store.create<NoteDoc>(id, { author, time, message: encodeMeta({ ...meta, kind: meta.kind === "agent" ? "agent" : "create", path }) }, (d) => {
+				d.content = text;
+			});
+			await this.updateIndex((d) => {
+				d.files[path] = id;
+			});
+			this.emit(path);
 			this.markSeen(path);
 		});
+	}
+
+	private async changeText(path: string, docId: string, text: string, author: string, meta: ChangeMeta, at?: string[]) {
+		const time = Math.floor(Date.now() / 1000);
+		const changed = await this.store.change<NoteDoc>(docId, { author, time, at, message: encodeMeta({ ...meta, path }) }, (d) => {
+			// Whatever the editor last matched, the doc is about to move on.
+			this.liveShadow.delete(docId);
+			if (typeof d.content !== "string") d.content = "";
+			A.updateText(d, ["content"], text);
+		});
+		if (changed) this.emit(path);
+		this.markSeen(path);
 	}
 
 	private markSeen(path: string) {
@@ -300,6 +336,9 @@ export class Recorder {
 			return;
 		}
 		const now = Date.now();
+		const docId = this.index.files[path];
+		// Being typed in and recorded keystroke by keystroke: the disk lags the editor, so ignore it.
+		if (docId && this.liveShadow.has(docId) && now - (this.lastLive.get(docId) ?? 0) < LIVE_WINDOW_MS) return;
 		const prev = this.pending.get(path);
 		if (prev) clearTimeout(prev.timer);
 		const first = prev?.first ?? now;
@@ -323,6 +362,69 @@ export class Recorder {
 			return;
 		}
 		void this.commit(path, text, this.userAuthor, { kind: "create" });
+	}
+
+	/**
+	 * Keystroke-level recording: an editor changed `before` into `after` with
+	 * `splices`. They're applied to the doc as Automerge splices, provided the
+	 * doc still matches `before`; otherwise the doc is brought in line with
+	 * `after` in one go (unless an agent is mid-edit on this note, in which
+	 * case its change lands first and disk recording catches up).
+	 */
+	editorChanged(path: string, before: TextSnapshot, after: TextSnapshot, splices: Splice[]) {
+		const docId = this.index.files[path];
+		if (!docId || splices.length === 0) return; // a brand new note is recorded by its create event
+		const now = Date.now();
+		this.lastLive.set(docId, now);
+		// The editor is the source of truth now; older buffered disk text would only undo keystrokes.
+		const pending = this.pending.get(path);
+		if (pending) {
+			clearTimeout(pending.timer);
+			this.pending.delete(path);
+		}
+		const claimed = this.claimant(path) !== undefined;
+		void this.store.change<NoteDoc>(docId, { author: this.userAuthor, time: Math.floor(now / 1000), deferPersist: true }, (d) => {
+			if (this.liveShadow.get(docId) !== before) {
+				const current = typeof d.content === "string" ? d.content : null;
+				if (current === null) return;
+				const beforeText = before.toString();
+				if (current !== beforeText) {
+					// Another view of the same note already recorded this change.
+					if (current === after.toString()) {
+						this.liveShadow.set(docId, after);
+						return;
+					}
+					this.liveShadow.delete(docId);
+					if (claimed) return;
+					A.updateText(d, ["content"], after.toString());
+					this.liveShadow.set(docId, after);
+					return;
+				}
+			}
+			for (const s of splices) A.splice(d, ["content"], s.from, s.deleteCount, s.insert);
+			this.liveShadow.set(docId, after);
+		});
+		this.scheduleLiveEmit(path);
+	}
+
+	/** The editor reloaded the note from disk (e.g. something else changed the file). */
+	editorReloaded(path: string, text: string) {
+		const docId = this.index.files[path];
+		if (docId) this.liveShadow.delete(docId);
+		if (!docId || this.claimant(path)) return;
+		void this.commit(path, text, this.userAuthor, { kind: "external" });
+	}
+
+	private scheduleLiveEmit(path: string) {
+		const prev = this.liveEmitTimers.get(path);
+		if (prev) clearTimeout(prev);
+		this.liveEmitTimers.set(
+			path,
+			setTimeout(() => {
+				this.liveEmitTimers.delete(path);
+				this.emit(path);
+			}, LIVE_EMIT_MS),
+		);
 	}
 
 	/** Commit buffered edits now: for one note, or for all of them. */
@@ -398,7 +500,13 @@ export class Recorder {
 	beginEdit(author: string, paths: string[] | null, meta: EditMeta = {}): { end: (opts?: EditMeta) => Promise<void> } {
 		if (paths) for (const p of paths) void this.flush(p);
 		else void this.flush();
-		const edit: ActiveEdit = { author, paths: paths ? new Set(paths) : null, meta, start: Date.now(), touched: new Set() };
+		const edit: ActiveEdit = { author, paths: paths ? new Set(paths) : null, meta, start: Date.now(), touched: new Set(), startHeads: new Map() };
+		// Queued on each doc right after the flushes above (and before any later keystrokes),
+		// so these heads are exactly "the user's edits so far".
+		for (const p of paths ?? []) {
+			const docId = this.index.files[p];
+			if (docId) edit.startHeads.set(p, this.store.heads(docId));
+		}
 		this.edits.add(edit);
 		let ended: Promise<void> | null = null;
 		return {
@@ -417,7 +525,10 @@ export class Recorder {
 		await Promise.all(
 			[...paths].map(async (p) => {
 				const text = await this.host.readText(p);
-				if (text !== null) await this.commit(p, text, edit.author, agentMeta(edit.meta));
+				if (text === null) return;
+				// Apply the agent's change as of when it started, so typing in the meantime is merged, not overwritten.
+				const at = await edit.startHeads.get(p);
+				await this.commit(p, text, edit.author, agentMeta(edit.meta), at);
 			}),
 		);
 		setTimeout(() => this.edits.delete(edit), this.settings.graceMs);
@@ -530,6 +641,7 @@ export class Recorder {
 
 	close() {
 		for (const p of this.pending.values()) clearTimeout(p.timer);
+		for (const t of this.liveEmitTimers.values()) clearTimeout(t);
 		this.saveLocal();
 	}
 }
