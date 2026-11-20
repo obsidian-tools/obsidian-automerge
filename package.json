@@ -1,0 +1,65 @@
+{
+  "name": "obsidian-automerge-history",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Automatic, per-author version history for Obsidian notes, built on Automerge",
+  "main": "main.js",
+  "type": "module",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "tsc --noEmit && node esbuild.config.mjs production",
+    "test": "node --test test/*.test.ts"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@automerge/automerge": "^3.5.0",
+    "bs58check": "^4.0.0"
+  },
+  "devDependencies": {
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.43.13",
+    "@types/node": "^26.6.6",
+    "builtin-modules": "^5.5.0",
+    "esbuild": "^0.28.2",
+    "obsidian": "^1.14.4",
+    "typescript": "^7.0.2"
+  },
+  "allowScripts": {
+    "esbuild@0": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      [
+        null,
+        null,
+        true
+      ]
+    ],
+    "esbuild@0.28.2": true
+  }
+}
