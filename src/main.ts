@@ -43,7 +43,11 @@ export default class AutomergeHistoryPlugin extends Plugin {
 		this.registerEditorExtension(this.typingListener());
 
 		// Vault "create" events fire for every file while the vault loads; only listen after that.
-		this.app.workspace.onLayoutReady(() => {
+		this.app.workspace.onLayoutReady(async () => {
+			// Keep the history panel in the right sidebar without stealing focus.
+			if (this.app.workspace.getLeavesOfType(VIEW_TYPE_HISTORY).length === 0) {
+				await this.app.workspace.getRightLeaf(false)?.setViewState({ type: VIEW_TYPE_HISTORY, active: false });
+			}
 			this.start().catch((err) => {
 				console.error("[automerge-history] failed to start", err);
 				new Notice(`Automerge History failed to start: ${err instanceof Error ? err.message : String(err)}`);
