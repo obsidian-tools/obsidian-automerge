@@ -70,7 +70,8 @@ export default class AutomergeHistoryPlugin extends Plugin {
 				readText: async (path) => {
 					const f = this.app.vault.getFileByPath(path);
 					// Read from disk, not Obsidian's cache: agents write files behind its back.
-					return f ? this.app.vault.read(f) : null;
+					// Untracked files (excluded, binary, too big) never get history, whoever writes them.
+					return f && this.isTracked(f) ? this.app.vault.read(f) : null;
 				},
 				loadLocalState: () => parseLocalState(this.app.loadLocalStorage(LOCAL_STATE_KEY)),
 				saveLocalState: (s) => this.app.saveLocalStorage(LOCAL_STATE_KEY, s),
@@ -85,12 +86,10 @@ export default class AutomergeHistoryPlugin extends Plugin {
 			if (leaf.view instanceof HistoryView) leaf.view.attachRecorder();
 		}
 
-		const files = this.app.vault
-			.getFiles()
-			.filter((f) => this.isTracked(f))
-			.map((f) => ({ path: f.path, mtime: f.stat.mtime }));
+		const all = this.app.vault.getFiles();
+		const files = all.filter((f) => this.isTracked(f)).map((f) => ({ path: f.path, mtime: f.stat.mtime }));
 		let notice: Notice | null = null;
-		await rec.reconcile(files, (done, total) => {
+		await rec.reconcile(files, all.map((f) => f.path), (done, total) => {
 			if (total < 50) return;
 			notice ??= new Notice("", 0);
 			notice.setMessage(`Automerge History: recording ${done}/${total} notes…`);
@@ -116,16 +115,26 @@ export default class AutomergeHistoryPlugin extends Plugin {
 		return !this.settings.excludedFolders.some((dir) => file.path === dir || file.path.startsWith(`${dir}/`));
 	}
 
+	/** Still in the vault (not deleted while we were awaiting something). */
+	private isLive(f: TFile) {
+		return this.app.vault.getFileByPath(f.path) === f;
+	}
+
 	private registerVaultEvents(rec: Recorder) {
 		const { vault, workspace } = this.app;
 		this.registerEvent(
 			vault.on("modify", async (f) => {
-				if (this.isTracked(f)) rec.noteModified(f.path, await vault.cachedRead(f));
+				if (!this.isTracked(f)) return;
+				const text = await vault.cachedRead(f);
+				// Read the path after the await: the file may have been renamed or deleted meanwhile.
+				if (this.isLive(f)) rec.noteModified(f.path, text);
 			}),
 		);
 		this.registerEvent(
 			vault.on("create", async (f) => {
-				if (this.isTracked(f)) rec.noteCreated(f.path, await vault.cachedRead(f));
+				if (!this.isTracked(f)) return;
+				const text = await vault.cachedRead(f);
+				if (this.isLive(f)) rec.noteCreated(f.path, text);
 			}),
 		);
 		this.registerEvent(
@@ -154,7 +163,12 @@ export default class AutomergeHistoryPlugin extends Plugin {
 	private typingListener() {
 		return EditorView.updateListener.of((update) => {
 			if (!update.docChanged || !this.recorder) return;
-			if (!update.transactions.some((tr) => tr.annotation(Transaction.userEvent) !== undefined)) return;
+			// Every editor change has a userEvent; "set" is Obsidian reloading the file from disk, not typing.
+			const typed = update.transactions.some((tr) => {
+				const ev = tr.annotation(Transaction.userEvent);
+				return ev !== undefined && ev !== "set";
+			});
+			if (!typed) return;
 			const path = update.state.field(editorInfoField, false)?.file?.path;
 			if (path) this.recorder.userTyped(path);
 		});

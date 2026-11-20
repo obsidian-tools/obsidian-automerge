@@ -164,7 +164,7 @@ describe("recorder", () => {
 			["old-name.md", "renamed content"],
 		]);
 		const first = await setup({ fs, disk });
-		await first.rec.reconcile([...disk.keys()].map((path) => ({ path, mtime: 1 })));
+		await first.rec.reconcile([...disk.keys()].map((path) => ({ path, mtime: 1 })), disk.keys());
 		const renamedId = first.rec.docIdFor("old-name.md");
 		first.rec.close();
 
@@ -175,13 +175,68 @@ describe("recorder", () => {
 		disk.set("brand-new.md", "hi");
 		const second = await setup({ fs, disk, local: first.local() });
 		const future = Date.now() + 1000;
-		await second.rec.reconcile([...disk.keys()].map((path) => ({ path, mtime: future })));
+		await second.rec.reconcile([...disk.keys()].map((path) => ({ path, mtime: future })), disk.keys());
 
 		assert.equal(second.rec.docIdFor("new-name.md"), renamedId);
 		assert.equal(second.rec.docIdFor("old-name.md"), undefined);
 		assert.deepEqual(await second.kindsOf("keep.md"), ["create", "external"]);
 		assert.deepEqual(await second.kindsOf("brand-new.md"), ["create"]);
 		assert.equal(second.rec.trashed().length, 0);
+	});
+
+	test("renaming a folder keeps a note's buffered edits in its own history", async () => {
+		const { rec, type, kindsOf } = await setup();
+		rec.noteCreated("f/a.md", "a");
+		await rec.idle();
+		const id = rec.docIdFor("f/a.md");
+		type("f/a.md", "a, edited");
+		// Obsidian fires the folder rename, then one per child.
+		rec.noteRenamed("f", "g");
+		rec.noteRenamed("f/a.md", "g/a.md");
+		await rec.idle();
+		assert.equal(rec.docIdFor("g/a.md"), id);
+		assert.equal(rec.docIdFor("f/a.md"), undefined);
+		assert.deepEqual(await kindsOf("g/a.md"), ["create", "edit"]);
+	});
+
+	test("typing just before an agent edit starts stays the user's", async () => {
+		const { rec, pi, disk, authorsOf } = await setup();
+		rec.noteCreated("b.md", "b");
+		rec.userTyped("b.md"); // keystrokes not yet saved by Obsidian
+		const edit = rec.beginEdit(pi, null, { label: "bash" });
+		disk.set("b.md", "b typed");
+		rec.noteModified("b.md", "b typed"); // Obsidian's delayed save
+		await edit.end();
+		await rec.flush();
+		await rec.idle();
+		assert.deepEqual(await authorsOf("b.md"), ["user", "user"]);
+	});
+
+	test("reconcile doesn't trash notes that still exist but are no longer tracked", async () => {
+		const disk = new Map([["excluded/a.md", "a"]]);
+		const fs = new MemFs();
+		const first = await setup({ fs, disk });
+		await first.rec.reconcile([{ path: "excluded/a.md", mtime: 1 }], disk.keys());
+		first.rec.close();
+		const second = await setup({ fs, disk, local: first.local() });
+		await second.rec.reconcile([], disk.keys());
+		assert.equal(second.rec.trashed().length, 0);
+		assert.ok(second.rec.docIdFor("excluded/a.md"));
+	});
+
+	test("two devices that both create the index merge into one", async () => {
+		const fsA = new MemFs();
+		const fsB = new MemFs();
+		const a = await setup({ fs: fsA, disk: new Map([["a.md", "a"]]) });
+		const b = await setup({ fs: fsB, disk: new Map([["b.md", "b"]]) });
+		await a.rec.reconcile([{ path: "a.md", mtime: 1 }], ["a.md"]);
+		await b.rec.reconcile([{ path: "b.md", mtime: 1 }], ["b.md"]);
+		// Sync B's files into A's folder, as iCloud would.
+		for (const d of fsB.dirs) fsA.dirs.add(d);
+		for (const [p, data] of fsB.files) fsA.files.set(p, data);
+		const merged = await setup({ fs: fsA });
+		assert.ok(merged.rec.docIdFor("a.md"));
+		assert.ok(merged.rec.docIdFor("b.md"));
 	});
 
 	test("authors persist across reloads and the user author is stable", async () => {
