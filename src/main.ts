@@ -4,7 +4,7 @@ import { editorInfoField, normalizePath, Notice, Plugin, TFile, TFolder, type TA
 import type { AutomergeHistoryApi, HistoryAuthor } from "./api.ts";
 import { initAutomerge } from "./core/automerge.ts";
 import { DocStore } from "./core/docstore.ts";
-import { parseLocalState, Recorder } from "./core/recorder.ts";
+import { parseLocalState, Recorder, type Splice } from "./core/recorder.ts";
 import { FileSystemStorageAdapter } from "./core/storage.ts";
 import { DEFAULT_SETTINGS, HistorySettingTab, type HistorySettings } from "./settings.ts";
 import { DeletedNotesModal, HistoryView, VIEW_TYPE_HISTORY } from "./view.ts";
@@ -40,7 +40,7 @@ export default class AutomergeHistoryPlugin extends Plugin {
 			callback: () => this.recorder && new DeletedNotesModal(this.app, this).open(),
 		});
 		this.addSettingTab(new HistorySettingTab(this.app, this));
-		this.registerEditorExtension(this.typingListener());
+		this.registerEditorExtension(this.editorRecorder());
 
 		// Vault "create" events fire for every file while the vault loads; only listen after that.
 		this.app.workspace.onLayoutReady(async () => {
@@ -170,20 +170,28 @@ export default class AutomergeHistoryPlugin extends Plugin {
 	}
 
 	/**
-	 * Tell the recorder when the user (rather than a file reload) changes a
-	 * note, so agent edits running at the same time don't claim the user's work.
+	 * Record every editor change as it happens (keystrokes, paste, undo, …) as
+	 * Automerge splices. Reloads from disk ("set") are told apart: they're
+	 * something else changing the file, not typing.
 	 */
-	private typingListener() {
+	private editorRecorder() {
 		return EditorView.updateListener.of((update) => {
-			if (!update.docChanged || !this.recorder) return;
-			// Every editor change has a userEvent; "set" is Obsidian reloading the file from disk, not typing.
-			const typed = update.transactions.some((tr) => {
-				const ev = tr.annotation(Transaction.userEvent);
-				return ev !== undefined && ev !== "set";
+			const rec = this.recorder;
+			if (!update.docChanged || !rec) return;
+			const file = update.state.field(editorInfoField, false)?.file;
+			if (!file || !this.isTracked(file)) return;
+			const events = update.transactions.map((tr) => tr.annotation(Transaction.userEvent));
+			if (events.includes("set")) {
+				rec.editorReloaded(file.path, update.state.doc.toString());
+				return;
+			}
+			if (events.some((ev) => ev !== undefined)) rec.userTyped(file.path);
+			const splices: Splice[] = [];
+			// Positions: fromB is where the change sits once the earlier changes in this update are applied.
+			update.changes.iterChanges((fromA, toA, fromB, _toB, inserted) => {
+				splices.push({ from: fromB, deleteCount: toA - fromA, insert: inserted.toString() });
 			});
-			if (!typed) return;
-			const path = update.state.field(editorInfoField, false)?.file?.path;
-			if (path) this.recorder.userTyped(path);
+			rec.editorChanged(file.path, update.startState.doc, update.state.doc, splices);
 		});
 	}
 

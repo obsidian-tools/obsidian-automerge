@@ -176,7 +176,7 @@ export class HistoryView extends ItemView {
 		const line2 = body.createDiv("amh-row-line amh-meta");
 		const time = line2.createSpan({ cls: "amh-time", text: relativeTime(group.end) });
 		setTooltip(time, group.changes.length > 1 ? `${fullTime(group.start)} – ${fullTime(group.end)}` : fullTime(group.end));
-		if (group.changes.length > 1) line2.createSpan({ text: `${group.changes.length} saves` });
+		if (group.changes.length > 1) line2.createSpan({ text: `${group.changes.length} edits` });
 		if (isLatest) line2.createSpan({ cls: "amh-badge", text: "current" });
 		const stats = line2.createSpan("amh-stats");
 
