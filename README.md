@@ -2,8 +2,8 @@
 
 Automatic version history for every note in your vault, built on [Automerge](https://automerge.org). Each change records **who** made it, so edits by agents like [Pi](https://github.com/earendil-works/pi) show up separately from your own.
 
-- **Automatic snapshots.** Edits are buffered per note and saved as a version once the note has been idle for 20 s (at least every 5 min while you keep typing), and whenever you switch notes. Edits made outside Obsidian are recorded too.
-- **History sidebar.** A timeline for the active note with authors, time, and +/− counts. Click a version to see its diff, compare it with the current text, copy it, or restore it. Restoring adds a new version; nothing is lost.
+- **Keystroke-level history.** Every editor change (typing, paste, undo, multi-cursor edits) is recorded as it happens, as an Automerge splice at the exact position, not as a diff between saved files. Changes are written to disk in batches about once a second. Edits made outside the editor (other apps, sync, agents) are recorded from the file about 3 s after they stop.
+- **History sidebar.** A timeline for the active note with authors, time, and +/− counts. An author's consecutive edits are grouped into one entry until there's a 10-minute pause, and an agent's edits for one prompt are grouped together. The sidebar updates about a second after you pause. Click a version to see its diff, compare it with the current text, copy it, or restore it. Restoring adds a new version; nothing is lost.
 - **Renames and deletes.** History follows renames, including renames made while Obsidian was closed (detected by content). Deleted notes can be restored from the trash (🗑 in the sidebar, or the *Restore a deleted note* command).
 - **Authors.** Automerge 3.5 records an author on every change. You are one author, and other plugins can register their own (see [API](#api)).
 
@@ -11,7 +11,8 @@ Automatic version history for every note in your vault, built on [Automerge](htt
 
 | Piece | What it does |
 |---|---|
-| One Automerge doc per note | `{ content: string }`. Text is updated with `updateText`, so Automerge works out the diff. |
+| One Automerge doc per note | `{ content: string }`. Editor changes become `splice`s. Changes from disk go through `updateText`, so Automerge works out the diff. |
+| Agent edits | Applied with `changeAt` at the heads from when the agent started, so typing in the meantime is merged with the agent's change, not overwritten. |
 | Index doc | Maps path → doc id, plus trash and author registry. Renames only change the index, so history survives them. |
 | Storage | `.automerge/` in the vault, laid out like automerge-repo's storage: incremental chunks named by content hash, compacted into a snapshot once they outgrow it. Since chunk names never collide, a folder synced by iCloud/Dropbox merges cleanly. |
 | Doc ids | automerge-repo format, so moving to a `Repo` (for sync) later only needs the existing `StorageAdapter`. |
@@ -56,5 +57,4 @@ Symlink this folder into `<vault>/.obsidian/plugins/automerge-history` and enabl
 
 - Cross-device sync: plan is automerge-repo with a WebSocket sync server, reusing the storage adapter.
 - Branches: fork a note, edit, merge back.
-- Live keystroke-level recording via `@automerge/automerge-codemirror`.
 - Binary attachments.
