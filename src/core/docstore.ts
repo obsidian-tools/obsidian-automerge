@@ -22,6 +22,13 @@ export interface ChangeOptions {
 	time?: number;
 }
 
+export interface CreateWithActor {
+	/** Fixed actor id (hex); the doc gets no author. */
+	actor: string;
+	message?: string;
+	time?: number;
+}
+
 /**
  * Loads, caches and persists Automerge documents.
  *
@@ -123,10 +130,15 @@ export class DocStore {
 		return this.read(id, () => true).then((r) => r === true);
 	}
 
-	create<T>(id: string, opts: ChangeOptions, init: (doc: T) => void): Promise<void> {
+	/**
+	 * Create a doc. Pass `actor` instead of `author` for a deterministic first
+	 * change (same actor + same ops + same time = same change hash on every device).
+	 */
+	create<T>(id: string, opts: ChangeOptions | CreateWithActor, init: (doc: T) => void): Promise<void> {
 		return this.enqueue(id, async () => {
 			if (await this.entry(id)) throw new Error(`Document ${id} already exists`);
-			const doc = A.change(A.init<T>({ author: opts.author }), { message: opts.message, time: opts.time }, init);
+			const initOpts = "actor" in opts ? { actor: opts.actor } : { author: opts.author };
+			const doc = A.change(A.init<T>(initOpts), { message: opts.message, time: opts.time }, init);
 			const entry: Entry = { doc, savedHeads: [], chunks: [] };
 			this.entries.set(id, entry);
 			await this.persist(id, entry);

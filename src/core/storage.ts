@@ -93,7 +93,12 @@ export class FileSystemStorageAdapter implements StorageAdapterInterface {
 			const { files, folders } = await this.fs.list(d);
 			for (const f of files) {
 				const name = f.slice(f.lastIndexOf("/") + 1);
-				out.push({ key: [...keyParts, name], data: new Uint8Array(await this.fs.readBinary(f)) });
+				try {
+					out.push({ key: [...keyParts, name], data: new Uint8Array(await this.fs.readBinary(f)) });
+				} catch (err) {
+					// e.g. a cloud-sync placeholder that isn't downloaded yet; the rest of the doc still loads.
+					console.warn(`[automerge-history] couldn't read ${f}`, err);
+				}
 			}
 			for (const sub of folders) await walk(sub, [...keyParts, sub.slice(sub.lastIndexOf("/") + 1)]);
 		};

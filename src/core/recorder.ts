@@ -20,6 +20,12 @@ export interface VaultIndex {
 }
 
 export const INDEX_ID = "index";
+/** Actor for the index's first change only; see load(). */
+const INDEX_GENESIS_ACTOR = "00".repeat(16);
+/** Obsidian writes typing to disk on a 2 s debounce. */
+const EDITOR_SAVE_DELAY_MS = 2500;
+/** Agent edits that never end stop claiming files after this long. */
+const MAX_EDIT_MS = 15 * 60_000;
 
 export interface RecorderHost {
 	/** Read a note straight from disk; null if it doesn't exist. */
@@ -123,20 +129,28 @@ export class Recorder {
 	// ---------------------------------------------------------------- setup
 
 	async load(userName = "You") {
-		const existing = await this.store.read<VaultIndex, VaultIndex>(INDEX_ID, (d) => A.toJS(d) as VaultIndex);
-		if (existing) {
-			this.index = { files: existing.files ?? {}, trash: existing.trash ?? {}, authors: existing.authors ?? {} };
+		let existing = await this.store.read<VaultIndex, Partial<VaultIndex>>(INDEX_ID, (d) => A.toJS(d) as Partial<VaultIndex>);
+		if (!existing) {
+			// Every device creates the index with the same first change (fixed actor, no
+			// time, no author), so two devices that both start fresh end up with one
+			// index rather than two conflicting ones.
+			await this.store.create<VaultIndex>(INDEX_ID, { actor: INDEX_GENESIS_ACTOR, time: 0 }, (d) => {
+				d.files = {};
+				d.trash = {};
+				d.authors = {};
+			});
+			existing = { files: {}, trash: {}, authors: {} };
 		}
+		if (!existing.files || !existing.trash || !existing.authors) {
+			throw new Error("The history index in .automerge is incomplete — if it's still syncing from another device, reload once it's done.");
+		}
+		this.index = { files: existing.files, trash: existing.trash, authors: existing.authors };
 		const user = this.findAuthor("user") ?? newAuthorId();
 		this.userAuthor = user;
 		this.store.setDefaultAuthor(user);
 		// The index was loaded before we knew who the user is; reload it as them.
 		await this.store.unload(INDEX_ID);
-		if (!existing) {
-			const index: VaultIndex = { files: {}, trash: {}, authors: { [user]: { key: "user", name: userName, kind: "human" } } };
-			this.index = structuredClone(index);
-			await this.store.create<VaultIndex>(INDEX_ID, { author: user }, (d) => Object.assign(d, index));
-		} else if (!this.index.authors[user]) {
+		if (!this.index.authors[user]) {
 			await this.updateIndex((d) => {
 				d.authors[user] = { key: "user", name: userName, kind: "human" };
 			});
@@ -264,7 +278,10 @@ export class Recorder {
 		const typed = this.userTypedAt.get(path) ?? 0;
 		for (const e of this.edits) {
 			if (e.end !== undefined && now - e.end > this.settings.graceMs) continue;
-			if (typed > e.start) continue;
+			// An edit whose end() never came (the agent crashed) stops claiming files eventually.
+			if (e.end === undefined && now - e.start > MAX_EDIT_MS) continue;
+			// Obsidian saves typing up to ~2s late, so typing shortly before the edit began is still the user's.
+			if (typed > e.start - EDITOR_SAVE_DELAY_MS) continue;
 			if (e.paths ? e.paths.has(path) : true) return e;
 		}
 		return undefined;
@@ -322,8 +339,13 @@ export class Recorder {
 		return Promise.all(done).then(() => undefined);
 	}
 
+	/** Commit buffered edits for a note, or for every note inside a folder. */
+	private flushUnder(path: string) {
+		for (const p of [...this.pending.keys()]) if (p === path || p.startsWith(`${path}/`)) void this.flush(p);
+	}
+
 	noteRenamed(oldPath: string, newPath: string) {
-		void this.flush(oldPath);
+		this.flushUnder(oldPath);
 		void this.enqueue(async () => {
 			const moves: [string, string][] = [];
 			for (const p of Object.keys(this.index.files)) {
@@ -347,7 +369,7 @@ export class Recorder {
 	}
 
 	noteDeleted(path: string) {
-		void this.flush(path);
+		this.flushUnder(path);
 		void this.enqueue(async () => {
 			const gone = Object.keys(this.index.files).filter((p) => p === path || p.startsWith(`${path}/`));
 			if (gone.length === 0) return;
@@ -407,9 +429,13 @@ export class Recorder {
 	 * Bring history up to date with the vault: import notes we've never seen,
 	 * record edits made while Obsidian was closed, and move vanished notes to
 	 * the trash. Notes that were renamed while closed are recognized by content.
+	 *
+	 * `files` are the notes to track; `allPaths` is every file in the vault, so
+	 * notes that merely stopped being tracked (excluded, too big) aren't trashed.
 	 */
-	async reconcile(files: { path: string; mtime: number }[], onProgress?: (done: number, total: number) => void) {
-		const present = new Set(files.map((f) => f.path));
+	async reconcile(files: { path: string; mtime: number }[], allPaths: Iterable<string>, onProgress?: (done: number, total: number) => void) {
+		const present = new Set(allPaths);
+		for (const f of files) present.add(f.path);
 		const missing = Object.keys(this.index.files).filter((p) => !present.has(p));
 		const unknown = files.filter((f) => !this.index.files[f.path]);
 		const stale = files.filter((f) => this.index.files[f.path] && f.mtime > (this.lastSeen[f.path] ?? 0));
