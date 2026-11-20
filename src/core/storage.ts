@@ -109,6 +109,6 @@ export class FileSystemStorageAdapter implements StorageAdapterInterface {
 	async removeRange(prefix: StorageKey): Promise<void> {
 		const dir = this.pathFor(prefix);
 		if (await this.fs.exists(dir)) await this.fs.rmdir(dir, true);
-		for (const d of this.knownDirs) if (d === dir || d.startsWith(dir + "/")) this.knownDirs.delete(d);
+		for (const d of this.knownDirs) if (d === dir || d.startsWith(`${dir}/`)) this.knownDirs.delete(d);
 	}
 }
