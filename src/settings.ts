@@ -5,7 +5,9 @@ export interface HistorySettings {
 	/** Snapshot a note after this many seconds without edits. */
 	idleSeconds: number;
 	/** Snapshot at least this often while a note is being edited continuously. */
-	maxMinutes: number;
+	maxSeconds: number;
+	/** In the timeline, merge an author's consecutive snapshots unless they're this far apart. */
+	groupMinutes: number;
 	/** File extensions to keep history for. */
 	extensions: string[];
 	/** Vault folders to ignore. */
@@ -17,8 +19,9 @@ export interface HistorySettings {
 }
 
 export const DEFAULT_SETTINGS: HistorySettings = {
-	idleSeconds: 20,
-	maxMinutes: 5,
+	idleSeconds: 3,
+	maxSeconds: 30,
+	groupMinutes: 10,
 	extensions: ["md", "canvas", "base"],
 	excludedFolders: [],
 	maxFileKb: 2048,
@@ -45,7 +48,7 @@ export class HistorySettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Snapshot after idle")
-			.setDesc("Seconds without edits before a note's changes are saved as a version.")
+			.setDesc("Seconds without edits before a note's changes are recorded. Obsidian itself writes to disk about 2 seconds after you stop typing, so the total delay is roughly this plus 2.")
 			.addText((t) =>
 				t.setValue(String(s.idleSeconds)).onChange(async (v) => {
 					s.idleSeconds = positive(v, DEFAULT_SETTINGS.idleSeconds);
@@ -55,11 +58,22 @@ export class HistorySettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Snapshot at least every")
-			.setDesc("Minutes. While you keep typing, still save a version this often.")
+			.setDesc("Seconds. While you keep typing, still record changes this often.")
 			.addText((t) =>
-				t.setValue(String(s.maxMinutes)).onChange(async (v) => {
-					s.maxMinutes = positive(v, DEFAULT_SETTINGS.maxMinutes);
+				t.setValue(String(s.maxSeconds)).onChange(async (v) => {
+					s.maxSeconds = positive(v, DEFAULT_SETTINGS.maxSeconds);
 					await save();
+				}),
+			);
+
+		new Setting(containerEl)
+			.setName("Group edits within")
+			.setDesc("Minutes. Consecutive snapshots by the same author are shown as one entry until there's a pause this long.")
+			.addText((t) =>
+				t.setValue(String(s.groupMinutes)).onChange(async (v) => {
+					s.groupMinutes = positive(v, DEFAULT_SETTINGS.groupMinutes);
+					await save();
+					this.plugin.refreshViews();
 				}),
 			);
 

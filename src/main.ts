@@ -86,9 +86,7 @@ export default class AutomergeHistoryPlugin extends Plugin {
 		this.recorder = rec;
 		this.api = this.createApi(rec);
 		this.registerVaultEvents(rec);
-		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_HISTORY)) {
-			if (leaf.view instanceof HistoryView) leaf.view.attachRecorder();
-		}
+		for (const view of this.historyViews()) view.attachRecorder();
 
 		const all = this.app.vault.getFiles();
 		const files = all.filter((f) => this.isTracked(f)).map((f) => ({ path: f.path, mtime: f.stat.mtime }));
@@ -107,9 +105,20 @@ export default class AutomergeHistoryPlugin extends Plugin {
 	recorderSettings() {
 		return {
 			idleMs: this.settings.idleSeconds * 1000,
-			maxMs: this.settings.maxMinutes * 60_000,
+			maxMs: this.settings.maxSeconds * 1000,
 			graceMs: 1500,
 		};
+	}
+
+	private historyViews(): HistoryView[] {
+		return this.app.workspace
+			.getLeavesOfType(VIEW_TYPE_HISTORY)
+			.map((l) => l.view)
+			.filter((v): v is HistoryView => v instanceof HistoryView);
+	}
+
+	refreshViews() {
+		for (const view of this.historyViews()) view.refresh();
 	}
 
 	isTracked(file: TAbstractFile): file is TFile {

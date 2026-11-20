@@ -1,6 +1,6 @@
 import { type App, FuzzySuggestModal, ItemView, Notice, setIcon, setTooltip, TFile, type WorkspaceLeaf } from "obsidian";
-import type { ChangeInfo, TextDiff } from "./core/history.ts";
-import { diffLines } from "./core/history.ts";
+import type { ChangeGroup, ChangeInfo, TextDiff } from "./core/history.ts";
+import { diffLines, groupChanges } from "./core/history.ts";
 import { fullTime, relativeTime, shortTime } from "./time.ts";
 import type { NoteHistory } from "./core/recorder.ts";
 import type AutomergeHistoryPlugin from "./main.ts";
@@ -115,15 +115,15 @@ export class HistoryView extends ItemView {
 			return;
 		}
 
-		const changes = [...history.changes].reverse();
 		const byHash = new Map(history.changes.map((c) => [c.hash, c]));
+		const groups = groupChanges(history.changes, this.plugin.settings.groupMinutes * 60_000).reverse();
 		const list = el.createDiv("amh-list");
-		for (const [i, change] of changes.slice(0, this.shown).entries()) {
-			await this.renderRow(list, change, i === 0, byHash);
+		for (const [i, group] of groups.slice(0, this.shown).entries()) {
+			await this.renderRow(list, group, i === 0, byHash);
 			if (token !== this.renderToken) return;
 		}
-		if (changes.length > this.shown) {
-			const more = el.createEl("button", { cls: "amh-more", text: `Show ${Math.min(PAGE, changes.length - this.shown)} more` });
+		if (groups.length > this.shown) {
+			const more = el.createEl("button", { cls: "amh-more", text: `Show ${Math.min(PAGE, groups.length - this.shown)} more` });
 			more.onclick = () => {
 				this.shown += PAGE;
 				this.refresh();
@@ -131,14 +131,14 @@ export class HistoryView extends ItemView {
 		}
 	}
 
-	private authorOf(change: ChangeInfo) {
+	private authorOf(author: string | null) {
 		const rec = this.plugin.recorder!;
-		const info = change.author ? rec.authors()[change.author] : undefined;
-		return { name: info?.name ?? "Unknown", kind: info?.kind ?? "human", isUser: change.author === rec.userAuthor };
+		const info = author ? rec.authors()[author] : undefined;
+		return { name: info?.name ?? "Unknown", kind: info?.kind ?? "human" };
 	}
 
-	private describe(change: ChangeInfo, byHash: Map<string, ChangeInfo>): string {
-		const m = change.meta;
+	private describe(group: ChangeGroup, byHash: Map<string, ChangeInfo>): string {
+		const m = group.changes[0].meta;
 		switch (m?.kind) {
 			case "create":
 				return "Created";
@@ -148,65 +148,71 @@ export class HistoryView extends ItemView {
 				const from = m.restoredFrom ? byHash.get(m.restoredFrom) : undefined;
 				return from ? `Restored version from ${shortTime(from.time)}` : "Restored an earlier version";
 			}
-			case "agent":
-				return m.label ? capitalize(m.label) : "Edited";
+			case "agent": {
+				// e.g. "Edit, write" for a prompt that used several tools.
+				const labels = [...new Set(group.changes.map((c) => c.meta?.label).filter((l): l is string => !!l))];
+				return labels.length ? capitalize(labels.join(", ")) : "Edited";
+			}
 			default:
 				return "Edited";
 		}
 	}
 
-	private async renderRow(list: HTMLElement, change: ChangeInfo, isLatest: boolean, byHash: Map<string, ChangeInfo>) {
+	private async renderRow(list: HTMLElement, group: ChangeGroup, isLatest: boolean, byHash: Map<string, ChangeInfo>) {
 		const rec = this.plugin.recorder!;
 		const history = this.history!;
-		const author = this.authorOf(change);
+		const author = this.authorOf(group.author);
+		const first = group.changes[0];
 		const row = list.createDiv({ cls: `amh-row amh-kind-${author.kind}` });
-		if (this.expanded === change.hash) row.addClass("is-expanded");
+		if (this.expanded === group.id) row.addClass("is-expanded");
 
 		const top = row.createDiv("amh-row-top");
 		top.createSpan({ cls: "amh-dot" });
 		const body = top.createDiv("amh-row-body");
 		const line1 = body.createDiv("amh-row-line");
 		line1.createSpan({ cls: "amh-author", text: author.name });
-		line1.createSpan({ cls: "amh-label", text: this.describe(change, byHash) });
-		if (change.meta?.context) body.createDiv({ cls: "amh-context", text: change.meta.context });
+		line1.createSpan({ cls: "amh-label", text: this.describe(group, byHash) });
+		if (first.meta?.context) body.createDiv({ cls: "amh-context", text: first.meta.context });
 		const line2 = body.createDiv("amh-row-line amh-meta");
-		const time = line2.createSpan({ cls: "amh-time", text: relativeTime(change.time) });
-		setTooltip(time, fullTime(change.time));
+		const time = line2.createSpan({ cls: "amh-time", text: relativeTime(group.end) });
+		setTooltip(time, group.changes.length > 1 ? `${fullTime(group.start)} – ${fullTime(group.end)}` : fullTime(group.end));
+		if (group.changes.length > 1) line2.createSpan({ text: `${group.changes.length} saves` });
 		if (isLatest) line2.createSpan({ cls: "amh-badge", text: "current" });
 		const stats = line2.createSpan("amh-stats");
 
-		const diff = await rec.diff(history.docId, change.deps, [change.hash]);
+		const diff = await rec.diff(history.docId, group.from, group.to);
 		if (diff) {
 			if (diff.inserted) stats.createSpan({ cls: "amh-ins", text: `+${diff.inserted}` });
 			if (diff.deleted) stats.createSpan({ cls: "amh-del", text: `−${diff.deleted}` });
 		}
 
 		top.onclick = () => {
-			this.expanded = this.expanded === change.hash ? null : change.hash;
+			this.expanded = this.expanded === group.id ? null : group.id;
 			this.compareWithCurrent = false;
 			this.refresh();
 		};
-		if (this.expanded !== change.hash) return;
+		if (this.expanded !== group.id) return;
 
+		const last = group.changes[group.changes.length - 1];
 		const detail = row.createDiv("amh-detail");
 		const bar = detail.createDiv("amh-detail-bar");
 		if (!isLatest) {
-			const toggle = bar.createEl("button", { text: this.compareWithCurrent ? "Show this change" : "Compare with current" });
+			const toggle = bar.createEl("button", { text: this.compareWithCurrent ? "Show these changes" : "Compare with current" });
 			toggle.onclick = () => {
 				this.compareWithCurrent = !this.compareWithCurrent;
 				this.refresh();
 			};
 			const restore = bar.createEl("button", { cls: "mod-cta", text: "Restore this version" });
-			restore.onclick = () => this.restore(change);
+			restore.onclick = () => this.restore(last);
 		}
 		const copy = bar.createEl("button", { text: "Copy text" });
 		copy.onclick = async () => {
-			const text = await rec.textAt(history.docId, [change.hash]);
+			const text = await rec.textAt(history.docId, group.to);
 			if (text !== undefined) await navigator.clipboard.writeText(text);
 			new Notice("Copied this version to the clipboard");
 		};
 
-		const shown = this.compareWithCurrent ? await rec.diff(history.docId, [change.hash], history.heads) : diff;
+		const shown = this.compareWithCurrent ? await rec.diff(history.docId, group.to, history.heads) : diff;
 		if (shown) renderDiff(detail.createDiv("amh-diff"), shown);
 	}
 
