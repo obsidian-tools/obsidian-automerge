@@ -5,5 +5,6 @@
   "minAppVersion": "1.8.7",
   "description": "Automatic version history for your notes, with per-author attribution, built on Automerge.",
   "author": "just-be",
+  "authorUrl": "https://github.com/just-be-dev",
   "isDesktopOnly": false
 }

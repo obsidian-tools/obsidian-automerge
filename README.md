@@ -7,6 +7,24 @@ Automatic version history for every note in your vault, built on [Automerge](htt
 - **Renames and deletes.** History follows renames, including renames made while Obsidian was closed (detected by content). Deleted notes can be restored from the trash (🗑 in the sidebar, or the *Restore a deleted note* command).
 - **Authors.** Automerge 3.5 records an author on every change. You are one author, and other plugins can register their own (see [API](#api)).
 
+## Install
+
+Not yet in the community plugin directory. To install manually, build it (see [Develop](#develop)) and copy `main.js`, `manifest.json`, and `styles.css` into `<vault>/.obsidian/plugins/automerge-history/`, then enable **Automerge History** under Settings → Community plugins.
+
+History is stored in `.automerge/` at the root of your vault.
+
+## Settings
+
+| Setting | Default | What it does |
+|---|---|---|
+| Snapshot after idle | 3 s | Seconds without edits before changes made outside the editor are recorded. |
+| Snapshot at least every | 30 s | While a note keeps changing, still record this often. |
+| Group edits within | 10 min | Consecutive edits by one author show as one timeline entry until a pause this long. |
+| Tracked file types | `md, canvas, base` | Comma-separated extensions to keep history for. |
+| Excluded folders | none | One vault folder per line. |
+| Maximum file size | 2048 KB | Larger files are not tracked. |
+| Your name | `You` | How your edits are labelled in history. |
+
 ## How it works
 
 | Piece | What it does |
