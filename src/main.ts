@@ -6,6 +6,7 @@ import { DocStore } from "./core/docstore.ts";
 import { parseLocalState, Recorder } from "./core/recorder.ts";
 import { FileSystemStorageAdapter } from "./core/storage.ts";
 import { authoredBy, recordEditorUpdate } from "./editor.ts";
+import { awaitPreviousShutdown, leaveShutdown } from "./handoff.ts";
 import { DEFAULT_SETTINGS, HistorySettingTab, type HistorySettings } from "./settings.ts";
 import { DeletedNotesModal, HistoryView, VIEW_TYPE_HISTORY } from "./view.ts";
 
@@ -56,17 +57,25 @@ export default class AutomergeHistoryPlugin extends Plugin {
 	}
 
 	onunload() {
-		const rec = this.recorder;
+		this.unloaded = true;
+		const rec = this.recorder ?? this.starting;
 		this.recorder = null;
+		this.starting = null;
 		this.api = undefined;
-		if (rec) {
-			void rec.flush().then(() => rec.idle());
-			rec.close();
-		}
+		// Store everything before a re-enabled copy of the plugin loads history (it waits for this).
+		if (rec) leaveShutdown(rec.shutdown());
 	}
 
+	/** Set by onunload; start() checks it after every await. */
+	private unloaded = false;
+	/** The recorder while start() is loading it, so an unload mid-start still shuts it down. */
+	private starting: Recorder | null = null;
+
 	private async start() {
+		// Disabled and re-enabled: let the previous instance finish writing first, or we'd load stale history.
+		if ((await awaitPreviousShutdown()) === "timeout") console.warn("[automerge-history] previous instance still shutting down; loading anyway");
 		await initAutomerge();
+		if (this.unloaded) return;
 		const store = new DocStore(new FileSystemStorageAdapter(this.app.vault.adapter, STORAGE_DIR), { author: "00", maxCached: 64 });
 		const rec = new Recorder(
 			store,
@@ -82,7 +91,10 @@ export default class AutomergeHistoryPlugin extends Plugin {
 			},
 			this.recorderSettings(),
 		);
+		this.starting = rec;
 		await rec.load(this.settings.userName);
+		if (this.unloaded) return; // onunload already shut it down
+		this.starting = null;
 		this.recorder = rec;
 		this.api = this.createApi(rec);
 		this.registerVaultEvents(rec);

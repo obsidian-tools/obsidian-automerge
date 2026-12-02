@@ -139,6 +139,8 @@ export class Recorder {
 	private serial: Promise<unknown> = Promise.resolve();
 	private listeners = new Set<Listener>();
 	userAuthor = "";
+	/** Set by shutdown(): new events are ignored; a later instance picks up from disk. */
+	private closed = false;
 
 	constructor(store: DocStore, host: RecorderHost, settings: RecorderSettings) {
 		this.store = store;
@@ -325,6 +327,7 @@ export class Recorder {
 
 	/** A note was written (by Obsidian's editor or anything else). `text` is its new content. */
 	noteModified(path: string, text: string) {
+		if (this.closed) return;
 		const claim = this.claimant(path);
 		if (claim) {
 			// Known-path edits read the file themselves when they end. Unknown-path edits
@@ -351,6 +354,7 @@ export class Recorder {
 	}
 
 	noteCreated(path: string, text: string) {
+		if (this.closed) return;
 		if (this.index.files[path]) {
 			this.noteModified(path, text);
 			return;
@@ -377,7 +381,7 @@ export class Recorder {
 	 */
 	editorChanged(path: string, before: TextSnapshot, after: TextSnapshot, splices: Splice[], by?: { author: string; meta?: EditMeta }) {
 		const docId = this.index.files[path];
-		if (!docId || splices.length === 0) return; // a brand new note is recorded by its create event
+		if (this.closed || !docId || splices.length === 0) return; // a brand new note is recorded by its create event
 		const now = Date.now();
 		this.lastLive.set(docId, now);
 		// The editor is the source of truth now; older buffered disk text would only undo keystrokes.
@@ -415,6 +419,7 @@ export class Recorder {
 
 	/** The editor reloaded the note from disk (e.g. something else changed the file). */
 	editorReloaded(path: string, text: string) {
+		if (this.closed) return;
 		const docId = this.index.files[path];
 		if (docId) this.liveShadow.delete(docId);
 		if (!docId || this.claimant(path)) return;
@@ -453,6 +458,7 @@ export class Recorder {
 	}
 
 	noteRenamed(oldPath: string, newPath: string) {
+		if (this.closed) return;
 		this.flushUnder(oldPath);
 		void this.enqueue(async () => {
 			const moves: [string, string][] = [];
@@ -477,6 +483,7 @@ export class Recorder {
 	}
 
 	noteDeleted(path: string) {
+		if (this.closed) return;
 		this.flushUnder(path);
 		void this.enqueue(async () => {
 			const gone = Object.keys(this.index.files).filter((p) => p === path || p.startsWith(`${path}/`));
@@ -504,6 +511,8 @@ export class Recorder {
 	 * can't be mistaken for the user's).
 	 */
 	beginEdit(author: string, paths: string[] | null, meta: EditMeta = {}): { end: (opts?: EditMeta) => Promise<void> } {
+		// A caller holding on to an author from before a disable/re-enable: the next instance sees the file changed.
+		if (this.closed) return { end: async () => {} };
 		if (paths) for (const p of paths) void this.flush(p);
 		else void this.flush();
 		const edit: ActiveEdit = { author, paths: paths ? new Set(paths) : null, meta, start: Date.now(), touched: new Set(), startHeads: new Map() };
@@ -521,12 +530,15 @@ export class Recorder {
 	}
 
 	private async endEdit(edit: ActiveEdit, opts: EditMeta) {
+		// Shut down meanwhile: the next instance records the file as changed while history was off.
+		if (this.closed) return;
 		edit.meta = { ...edit.meta, ...stripUndefined(opts) };
 		if (!edit.paths) {
 			// Wait for the file watcher to report what the command changed.
 			await sleep(this.settings.graceMs);
 		}
 		edit.end = Date.now();
+		if (this.closed) return;
 		const paths = edit.paths ?? edit.touched;
 		await Promise.all(
 			[...paths].map(async (p) => {
@@ -571,6 +583,8 @@ export class Recorder {
 		const tick = () => onProgress?.(++done, total);
 
 		for (const f of unknown) {
+			// Shut down mid-way: stop here; the next instance's reconcile carries on.
+			if (this.closed) return;
 			const text = await this.host.readText(f.path);
 			if (text === null) {
 				tick();
@@ -588,10 +602,12 @@ export class Recorder {
 			if (done % 50 === 0) await this.idle();
 		}
 		for (const f of stale) {
+			if (this.closed) return;
 			const text = await this.host.readText(f.path);
 			if (text !== null) await this.commit(f.path, text, this.userAuthor, { kind: this.dirty[f.path] ? "edit" : "external" });
 			tick();
 		}
+		if (this.closed) return;
 		for (const p of missing) this.noteDeleted(p);
 		await this.idle();
 		this.saveLocal();
@@ -644,6 +660,28 @@ export class Recorder {
 		await create(text);
 		this.emit(path);
 	}
+
+	/**
+	 * Stop recording and store everything: buffered snapshots, keystrokes
+	 * waiting to be written, device-local state. Resolves once it's all on disk,
+	 * after which this recorder must not be used. A recorder created after this
+	 * resolves starts from exactly what was recorded.
+	 */
+	shutdown(): Promise<void> {
+		if (this.closed) return this.shutdownDone ?? Promise.resolve();
+		this.closed = true;
+		this.shutdownDone = (async () => {
+			try {
+				await this.flush();
+				await this.idle();
+			} finally {
+				this.close();
+				this.store.close();
+			}
+		})();
+		return this.shutdownDone;
+	}
+	private shutdownDone: Promise<void> | null = null;
 
 	close() {
 		for (const p of this.pending.values()) clearTimeout(p.timer);
