@@ -370,8 +370,12 @@ export class Recorder {
 	 * doc still matches `before`; otherwise the doc is brought in line with
 	 * `after` in one go (unless an agent is mid-edit on this note, in which
 	 * case its change lands first and disk recording catches up).
+	 *
+	 * Changes are the user's unless `by` says another author made them in the
+	 * editor (e.g. an agent replacing a selection); those get their own change
+	 * with that author's label and context, like an agent edit.
 	 */
-	editorChanged(path: string, before: TextSnapshot, after: TextSnapshot, splices: Splice[]) {
+	editorChanged(path: string, before: TextSnapshot, after: TextSnapshot, splices: Splice[], by?: { author: string; meta?: EditMeta }) {
 		const docId = this.index.files[path];
 		if (!docId || splices.length === 0) return; // a brand new note is recorded by its create event
 		const now = Date.now();
@@ -383,7 +387,9 @@ export class Recorder {
 			this.pending.delete(path);
 		}
 		const claimed = this.claimant(path) !== undefined;
-		void this.store.change<NoteDoc>(docId, { author: this.userAuthor, time: Math.floor(now / 1000), deferPersist: true }, (d) => {
+		const author = by?.author ?? this.userAuthor;
+		const message = by ? encodeMeta({ ...agentMeta(by.meta ?? {}), path }) : undefined;
+		void this.store.change<NoteDoc>(docId, { author, time: Math.floor(now / 1000), message, deferPersist: true }, (d) => {
 			if (this.liveShadow.get(docId) !== before) {
 				const current = typeof d.content === "string" ? d.content : null;
 				if (current === null) return;

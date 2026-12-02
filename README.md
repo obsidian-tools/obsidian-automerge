@@ -54,9 +54,15 @@ await edit?.end();
 // Unknown files (e.g. a shell command): every note that changes before end(),
 // except ones the user is typing in, is attributed to you.
 const run = me?.beginEdit(null, { label: "bash" });
+
+// Edits made in the editor (replacing a selection, inserting a completion):
+// annotate the CodeMirror transaction. It's recorded under your author as its
+// own entry; typing before and after stays the user's.
+const credit = me?.editorAnnotation?.({ label: "Shorten", context: "the original text" });
+view.dispatch({ changes, annotations: credit instanceof Annotation ? [credit] : [] });
 ```
 
-See `src/api.ts` for the types (copy them, the file has no dependencies). The Pi Agent plugin uses this so Pi's `write`/`edit`/`bash` tool calls appear in history as **Pi**, along with the prompt that caused them.
+See `src/api.ts` for the types (copy them, the file has no dependencies). The Pi Agent plugin uses this so Pi's `write`/`edit`/`bash` tool calls appear in history as **Pi**, along with the prompt that caused them, and so applied selection actions appear as e.g. **Pi · Alternatives**.
 
 ## Develop
 

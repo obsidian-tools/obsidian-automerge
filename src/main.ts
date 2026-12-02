@@ -1,11 +1,11 @@
-import { Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { editorInfoField, normalizePath, Notice, Plugin, TFile, TFolder, type TAbstractFile } from "obsidian";
 import type { AutomergeHistoryApi, HistoryAuthor } from "./api.ts";
 import { initAutomerge } from "./core/automerge.ts";
 import { DocStore } from "./core/docstore.ts";
-import { parseLocalState, Recorder, type Splice } from "./core/recorder.ts";
+import { parseLocalState, Recorder } from "./core/recorder.ts";
 import { FileSystemStorageAdapter } from "./core/storage.ts";
+import { authoredBy, recordEditorUpdate } from "./editor.ts";
 import { DEFAULT_SETTINGS, HistorySettingTab, type HistorySettings } from "./settings.ts";
 import { DeletedNotesModal, HistoryView, VIEW_TYPE_HISTORY } from "./view.ts";
 
@@ -172,7 +172,8 @@ export default class AutomergeHistoryPlugin extends Plugin {
 	/**
 	 * Record every editor change as it happens (keystrokes, paste, undo, …) as
 	 * Automerge splices. Reloads from disk ("set") are told apart: they're
-	 * something else changing the file, not typing.
+	 * something else changing the file, not typing. Transactions carrying an
+	 * author's editorAnnotation() are recorded under that author.
 	 */
 	private editorRecorder() {
 		return EditorView.updateListener.of((update) => {
@@ -180,18 +181,7 @@ export default class AutomergeHistoryPlugin extends Plugin {
 			if (!update.docChanged || !rec) return;
 			const file = update.state.field(editorInfoField, false)?.file;
 			if (!file || !this.isTracked(file)) return;
-			const events = update.transactions.map((tr) => tr.annotation(Transaction.userEvent));
-			if (events.includes("set")) {
-				rec.editorReloaded(file.path, update.state.doc.toString());
-				return;
-			}
-			if (events.some((ev) => ev !== undefined)) rec.userTyped(file.path);
-			const splices: Splice[] = [];
-			// Positions: fromB is where the change sits once the earlier changes in this update are applied.
-			update.changes.iterChanges((fromA, toA, fromB, _toB, inserted) => {
-				splices.push({ from: fromB, deleteCount: toA - fromA, insert: inserted.toString() });
-			});
-			rec.editorChanged(file.path, update.startState.doc, update.state.doc, splices);
+			recordEditorUpdate(rec, file.path, update.transactions);
 		});
 	}
 
@@ -206,6 +196,7 @@ export default class AutomergeHistoryPlugin extends Plugin {
 						const tracked = paths?.map((p) => normalizePath(p)) ?? null;
 						return rec.beginEdit(id, tracked, meta);
 					},
+					editorAnnotation: (meta) => authoredBy.of({ author: id, meta: { label: meta?.label, context: meta?.context } }),
 				};
 			},
 		};

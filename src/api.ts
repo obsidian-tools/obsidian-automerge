@@ -7,6 +7,11 @@
  *   // ... write the file ...
  *   await edit?.end();
  *
+ *   // An edit made in the editor (e.g. replacing a selection) is a CodeMirror
+ *   // transaction instead: mark it with an annotation.
+ *   const credit = pi?.editorAnnotation?.({ label: "Shorten", context: "the original text" });
+ *   view.dispatch({ changes, annotations: credit ? [credit as Annotation<unknown>] : [] });
+ *
  * Keep this file dependency-free so other plugins can copy it.
  */
 
@@ -37,6 +42,16 @@ export interface HistoryAuthor {
 	 * stay attributed to the user.
 	 */
 	beginEdit(paths: string[] | null, meta?: HistoryEditMeta): HistoryEdit;
+	/**
+	 * A CodeMirror `Annotation` (typed `unknown` to keep this file
+	 * dependency-free) that marks an editor transaction as this author's edit.
+	 * Add it to the transaction's `annotations`; the change is recorded under
+	 * this author with `meta`, as its own timeline entry, and typing before or
+	 * after it stays the user's. Undo/redo of it count as the user's edits.
+	 *
+	 * Added after apiVersion 1 shipped: check it exists before calling.
+	 */
+	editorAnnotation?(meta?: HistoryEditMeta): unknown;
 }
 
 export interface AutomergeHistoryApi {
